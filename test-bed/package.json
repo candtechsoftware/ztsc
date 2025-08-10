@@ -1,0 +1,17 @@
+{
+  "name": "test-bed",
+  "version": "1.0.0",
+  "description": "TypeScript test project",
+  "main": "index.js",
+  "scripts": {
+    "prebuild": "../zig-out/bin/ztsc src --out-dir .",
+    "build": "tsc -p tsconfig.predist.json",
+    "start": "node dist/index.js",
+    "dev": "npm run build && npm run start",
+    "clean": "rm -rf predist dist 2>/dev/null || exit 0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.9.2"
+  }
+}

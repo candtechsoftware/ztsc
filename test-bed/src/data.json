@@ -1,0 +1,22 @@
+{
+  "errors": [
+    "NOT_FOUND",
+    "SERVER_ERROR", 
+    "VALIDATION_ERROR",
+    "UNAUTHORIZED",
+    "FORBIDDEN"
+  ],
+  "statusCodes": [
+    { "name": "OK", "code": 200 },
+    { "name": "BAD_REQUEST", "code": 400 },
+    { "name": "NOT_FOUND", "code": 404 },
+    { "name": "SERVER_ERROR", "code": 500 }
+  ],
+  "apiEndpoints": [
+    "/api/users",
+    "/api/posts", 
+    "/api/comments",
+    "/api/auth/login",
+    "/api/auth/logout"
+  ]
+}

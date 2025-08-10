@@ -1,0 +1,12 @@
+.{
+    .name = .ztsc,
+    .version = "0.0.0",
+    .fingerprint = 0xa69745bf628ec2a4, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.15.0-dev.1274+147a85280",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

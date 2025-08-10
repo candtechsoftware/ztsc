@@ -1,0 +1,29 @@
+// raddbg 0.9.20 project file
+
+recent_file: path: "src/root.zig"
+recent_file: path: "src/main.zig"
+recent_file: path: "../../gits/zig/lib/libc/mingw/crt/crtexe.c"
+recent_file: path: "../../gits/zig/lib/std/start.zig"
+recent_file: path: "../../gits/zig/lib/std/posix.zig"
+target:
+{
+  executable: "zig-out/bin/ztsc.exe"
+  enabled: 1
+  working_directory: ""
+  arguments: "--path test-bed/src"
+}
+breakpoint:
+{
+  source_location: "src/root.zig:54:1"
+  hit_count: 0
+}
+breakpoint:
+{
+  source_location: "src/root.zig:48:1"
+  hit_count: 1
+}
+breakpoint:
+{
+  source_location: "src/root.zig:49:1"
+  hit_count: 0
+}
