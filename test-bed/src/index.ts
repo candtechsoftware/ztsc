@@ -3,7 +3,7 @@ import { Point, addPoints } from './point';
 // Basic comptime block - point addition
 const point1: Point = { x: 3, y: 4 };
 const point2: Point = { x: 5, y: 6 };
-const result = comptime {addPoints(point1, point2);} 
+const result = comptime { addPoints(point1, point2) } 
 
 // Comptime expression - simple arithmetic
 const magicNumber = comptime { 22 + 20 };
@@ -17,11 +17,11 @@ const config = comptime {
     };
 };
 
-// Comptime conditional based on environment
-comptime if (process.env.NODE_ENV === "development") {
-    console.log("Running in development mode");
+// Now use comptime if with the process.env state from the previous block
+comptime if (process.env.PLATFORM === "ios") {
+    console.log("Code for ios");
 } else {
-    console.log("Running in production mode");
+    console.log("Code for android");
 }
 
 // Display results
@@ -32,10 +32,7 @@ console.log(`Magic Number: ${magicNumber}`);
 console.log(`Build Config:`, config);
 
 // Comptime array processing
-const numbers = comptime {
-    const arr = [1, 2, 3, 4, 5];
-    return arr.map(x => x * 2).filter(x => x > 4);
-};
+const numbers = comptime { [1, 2, 3, 4, 5].map(x => x * 2).filter(x => x > 4) };
 
 console.log(`Processed numbers:`, numbers);
 

@@ -31,6 +31,11 @@ pub fn main() !void {
 
     while (try walker.next()) |entry| {
         if (entry.kind == .file and std.mem.endsWith(u8, entry.path, ".ts")) {
+            // Skip files in predist directory to avoid recursive processing
+            if (std.mem.indexOf(u8, entry.path, "predist") != null) {
+                continue;
+            }
+            
             const input_path = try std.fmt.allocPrint(arena.allocator(), "{s}/{s}", .{ src_dir, entry.path });
             defer arena.allocator().free(input_path);
 

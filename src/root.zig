@@ -17,6 +17,7 @@ pub const App = struct {
         replacement: []const u8,
         transform_type: enum {
             comptime_block,
+            comptime_expression,
             comptime_enum,
             comptime_type,
             comptime_if,
@@ -403,7 +404,6 @@ pub const App = struct {
         var transforms = std.ArrayList(ComptimeTransform).init(self.allocator);
         defer transforms.deinit();
 
-        // First pass: Build symbol table from all source files
         const symbol_table = try self.buildSymbolTable(src_dir);
         defer {
             var iter = symbol_table.iterator();
@@ -414,18 +414,22 @@ pub const App = struct {
             table.deinit();
         }
 
-        // Find all transformations
-        try self.findComptimeBlocks(source, &transforms, src_dir, symbol_table);
+        var comptime_transforms = std.ArrayList(ComptimeTransform).init(self.allocator);
+        defer comptime_transforms.deinit();
+        
+        try self.findComptimeExpressions(source, &comptime_transforms);
+        try self.findComptimeBlocks(source, &comptime_transforms, src_dir, symbol_table);
+        try self.findComptimeIf(source, &comptime_transforms);
+        
+        try self.evaluateComptimeTransforms(source, &comptime_transforms, &transforms, src_dir, symbol_table);
+        
         try self.findComptimeEnums(source, &transforms, src_dir, symbol_table);
         try self.findComptimeTypes(source, &transforms, src_dir, symbol_table);
-        try self.findComptimeIf(source, &transforms);
 
-        // Parse inline functions first
         var inline_functions = std.ArrayList(InlineFunction).init(self.allocator);
         defer inline_functions.deinit();
         try self.parseInlineFunctions(source, &inline_functions, &transforms);
 
-        // Find and replace inline function calls
         for (inline_functions.items) |func| {
             try self.replaceInlineFunctionCalls(source, func, &transforms);
         }
@@ -441,7 +445,12 @@ pub const App = struct {
         for (transforms.items) |transform| {
             // Skip overlapping transforms
             if (transform.start_byte < last_end) {
-                std.log.warn("Skipping overlapping transform at {d}-{d} (last_end: {d})\n", .{ transform.start_byte, transform.end_byte, last_end });
+                std.log.warn("Skipping overlapping transform at {d}-{d} (last_end: {d}), type: {s}\n", .{ 
+                    transform.start_byte, 
+                    transform.end_byte, 
+                    last_end,
+                    @tagName(transform.transform_type)
+                });
                 continue;
             }
 
@@ -464,37 +473,69 @@ pub const App = struct {
         var i: usize = 0;
         while (i < source.len) {
             if (std.mem.startsWith(u8, source[i..], "comptime ")) {
-                const start = i;
-
-                // Skip "comptime " and find the expression
-                i += 9;
-
-                var end = i;
-                var depth: i32 = 0;
-                while (end < source.len) {
-                    if (source[end] == '(' or source[end] == '{' or source[end] == '[') {
-                        depth += 1;
-                    } else if (source[end] == ')' or source[end] == '}' or source[end] == ']') {
-                        depth -= 1;
-                    } else if (depth == 0 and (source[end] == ';' or source[end] == '\n')) {
-                        break;
-                    }
-                    end += 1;
+                // Skip if in comment
+                if (i > 1 and source[i-1] == '/' and source[i-2] == '/') {
+                    while (i < source.len and source[i] != '\n') i += 1;
+                    continue;
                 }
-
-                const expr = source[i..end];
-
-                const result = try evaluateExpression(self.allocator, expr);
-                defer self.allocator.free(result);
-
-                try transforms.append(.{
-                    .start_byte = @intCast(start),
-                    .end_byte = @intCast(end),
-                    .replacement = try self.arena.allocator().dupe(u8, result),
-                    .transform_type = .comptime_block,
-                });
-
-                i = end;
+                
+                const start = i;
+                i += 9;
+                
+                while (i < source.len and (source[i] == ' ' or source[i] == '\t')) i += 1;
+                
+                // Only handle expressions starting with { that aren't blocks
+                if (i < source.len and source[i] == '{') {
+                    // Check if this is a block (already handled by findComptimeBlocks)
+                    var j = i + 1;
+                    while (j < source.len and (source[j] == ' ' or source[j] == '\t' or source[j] == '\n')) j += 1;
+                    
+                    // If it starts with keywords like const, let, var, if, return, it's a block
+                    if (j < source.len) {
+                        const rest = source[j..];
+                        if (std.mem.startsWith(u8, rest, "const ") or
+                            std.mem.startsWith(u8, rest, "let ") or
+                            std.mem.startsWith(u8, rest, "var ") or
+                            std.mem.startsWith(u8, rest, "if ") or
+                            std.mem.startsWith(u8, rest, "for ") or
+                            std.mem.startsWith(u8, rest, "while ") or
+                            std.mem.startsWith(u8, rest, "return ") or
+                            std.mem.indexOf(u8, rest, ";") != null) {
+                            // This is a block, skip it
+                            i = start + 9;
+                            continue;
+                        }
+                    }
+                    
+                    var depth: i32 = 1;
+                    i += 1;
+                    const expr_start = i;
+                    
+                    while (i < source.len and depth > 0) {
+                        if (source[i] == '{') {
+                            depth += 1;
+                        } else if (source[i] == '}') {
+                            depth -= 1;
+                        }
+                        i += 1;
+                    }
+                    
+                    if (depth == 0) {
+                        const expr_end = i - 1;
+                        const expr = source[expr_start..expr_end];
+                        
+                        std.log.info("Found comptime expression at {d}-{d}\n", .{start, i});
+                        try transforms.append(.{
+                            .start_byte = @intCast(start),
+                            .end_byte = @intCast(i),
+                            .replacement = try self.allocator.dupe(u8, expr),
+                            .transform_type = .comptime_expression,
+                        });
+                    }
+                } else {
+                    // Not a valid comptime expression
+                    i = start + 1;
+                }
             } else {
                 i += 1;
             }
@@ -502,9 +543,12 @@ pub const App = struct {
     }
 
     fn findComptimeBlocks(self: *App, source: []const u8, transforms: *std.ArrayList(ComptimeTransform), src_dir: []const u8, symbol_table: std.StringHashMap([]Symbol)) !void {
+        _ = src_dir;
+        _ = symbol_table;
         var i: usize = 0;
         while (i < source.len) {
-            if (std.mem.startsWith(u8, source[i..], "comptime")) {
+            if (i + 8 <= source.len and std.mem.startsWith(u8, source[i..], "comptime")) {
+                std.log.info("Checking potential comptime at position {d}", .{i});
                 var is_enum_or_type = false;
                 if (i > 0) {
                     const look_back_start = if (i > 100) i - 100 else 0;
@@ -530,6 +574,7 @@ pub const App = struct {
                 }
 
                 if (is_enum_or_type) {
+                    std.log.info("  Skipping - is enum or type", .{});
                     i += 1;
                     continue;
                 }
@@ -541,64 +586,92 @@ pub const App = struct {
                 while (i < source.len and (source[i] == ' ' or source[i] == '\t')) i += 1;
 
                 if (i < source.len and source[i] == '{') {
+                    std.log.info("  Found opening brace at {d}", .{i});
                     var depth: i32 = 1;
                     i += 1;
                     const block_start = i;
-
-                    while (i < source.len and depth > 0) {
+                    std.log.info("  Starting block parse from position {d}", .{block_start});
+                    
+                    var loop_count: usize = 0;
+                    const max_loops = 10000; // Increase safety limit
+                    var last_i: usize = i;
+                    while (i < source.len and depth > 0 and loop_count < max_loops) {
+                        loop_count += 1;
+                        if (loop_count % 100 == 0) {
+                            std.log.info("  Loop {d}: position {d}, char '{c}', depth {d}", .{loop_count, i, source[i], depth});
+                        }
+                        // Check if we're stuck at the same position
+                        if (i == last_i and loop_count > 1) {
+                            std.log.err("Parser stuck at position {d}, char '{c}'", .{i, source[i]});
+                            return error.InfiniteLoop;
+                        }
+                        last_i = i;
                         if (source[i] == '{') {
                             depth += 1;
+                            i += 1;
                         } else if (source[i] == '}') {
                             depth -= 1;
+                            i += 1;
                         } else if (source[i] == '"' or source[i] == '\'') {
                             // Skip string literals
                             const quote = source[i];
+                            std.log.info("  Found string quote '{c}' at position {d}", .{quote, i});
                             i += 1;
                             while (i < source.len and source[i] != quote) {
-                                if (source[i] == '\\') i += 1;
+                                if (source[i] == '\\' and i + 1 < source.len) {
+                                    i += 2; // Skip escaped character
+                                } else {
+                                    i += 1;
+                                }
+                                if (i >= source.len) break;
+                            }
+                            if (i < source.len) {
+                                // Skip the closing quote
                                 i += 1;
                             }
+                            std.log.info("  String parsing ended at position {d}", .{i});
+                        } else {
+                            i += 1;
                         }
-                        i += 1;
                     }
 
-                    if (depth == 0) {
+                    if (loop_count >= max_loops) {
+                        std.log.err("Infinite loop detected in block parsing at position {d}", .{i});
+                        return error.InfiniteLoop;
+                    }
+                    
+                    if (depth == 0 and i > 0 and block_start < source.len and i - 1 >= block_start) {
                         const block_end = i - 1;
-                        var actual_end = i;
+                        const block_content = source[block_start..block_end];
+                        const actual_end = i;
                         
-                        // Check for trailing semicolon on the same line
-                        var j = i;
-                        var found_newline = false;
-                        while (j < source.len) {
-                            if (source[j] == '\n' or source[j] == '\r') {
-                                found_newline = true;
-                                break;
-                            } else if (source[j] == ';') {
-                                if (!found_newline) {
-                                    // Semicolon is on the same line, include it
-                                    actual_end = j + 1;
-                                }
-                                break;
-                            } else if (source[j] != ' ' and source[j] != '\t') {
-                                // Found non-whitespace that's not a semicolon
-                                break;
-                            }
-                            j += 1;
+                        var final_end = actual_end;
+                        if (actual_end < source.len and source[actual_end] == '\n') {
+                            final_end = actual_end + 1;
                         }
                         
-                        const block_content = source[block_start..block_end];
-                        const result = try evaluateComptimeBlock(self.allocator, block_content, src_dir, source, symbol_table);
-
+                        std.log.info("Found comptime block at {d}-{d}\n", .{start, final_end});
+                        std.log.info("About to cast: start={d}, final_end={d}", .{start, final_end});
+                        if (start > std.math.maxInt(u32) or final_end > std.math.maxInt(u32)) {
+                            std.log.err("Position too large for u32: start={d}, final_end={d}, max_u32={d}", .{start, final_end, std.math.maxInt(u32)});
+                            return error.PositionTooLarge;
+                        }
                         try transforms.append(.{
                             .start_byte = @intCast(start),
-                            .end_byte = @intCast(actual_end),
-                            .replacement = result,
+                            .end_byte = @intCast(final_end),
+                            .replacement = try self.allocator.dupe(u8, block_content),
                             .transform_type = .comptime_block,
                         });
+                    } else {
+                        std.log.info("  Block parsing failed - depth={d} at position {d}", .{depth, i});
+                        // Skip this malformed comptime block
+                        i = start + 9;
+                        continue;
                     }
                 } else {
                     // Not a block, check if it's "comptime if"
                     // But we'll handle that in findComptimeIf
+                    std.log.info("  No opening brace found at position {d}", .{i});
                 }
             } else {
                 i += 1;
@@ -642,17 +715,26 @@ pub const App = struct {
                         while (i < source.len and depth > 0) {
                             if (source[i] == '{') {
                                 depth += 1;
+                                i += 1;
                             } else if (source[i] == '}') {
                                 depth -= 1;
+                                i += 1;
                             } else if (source[i] == '"' or source[i] == '\'') {
                                 const quote = source[i];
                                 i += 1;
                                 while (i < source.len and source[i] != quote) {
-                                    if (source[i] == '\\') i += 1;
-                                    i += 1;
+                                    if (source[i] == '\\' and i + 1 < source.len) {
+                                        i += 2;
+                                    } else {
+                                        i += 1;
+                                    }
                                 }
+                                if (i < source.len) {
+                                    i += 1; // Skip the closing quote
+                                }
+                            } else {
+                                i += 1;
                             }
-                            i += 1;
                         }
 
                         if (depth == 0) {
@@ -751,18 +833,27 @@ pub const App = struct {
                             while (i < source.len and depth > 0) {
                                 if (source[i] == '{') {
                                     depth += 1;
+                                    i += 1;
                                 } else if (source[i] == '}') {
                                     depth -= 1;
+                                    i += 1;
                                 } else if (source[i] == '"' or source[i] == '\'') {
                                     // Skip string literals
                                     const quote = source[i];
                                     i += 1;
                                     while (i < source.len and source[i] != quote) {
-                                        if (source[i] == '\\') i += 1; // Skip escaped characters
-                                        i += 1;
+                                        if (source[i] == '\\' and i + 1 < source.len) {
+                                            i += 2; // Skip escaped characters
+                                        } else {
+                                            i += 1;
+                                        }
                                     }
+                                    if (i < source.len) {
+                                        i += 1; // Skip the closing quote
+                                    }
+                                } else {
+                                    i += 1;
                                 }
-                                i += 1;
                             }
 
                             if (depth == 0) {
@@ -827,6 +918,7 @@ pub const App = struct {
 
                     const cond_end = i - 1;
                     const condition = source[cond_start..cond_end];
+                    _ = condition;
 
                     while (i < source.len and source[i] == ' ') i += 1;
 
@@ -846,6 +938,7 @@ pub const App = struct {
 
                         const then_end = i - 1;
                         const then_block = source[then_start..then_end];
+                        _ = then_block;
 
                         var else_block: ?[]const u8 = null;
                         const check_pos = i;
@@ -876,13 +969,10 @@ pub const App = struct {
                             i = check_pos; // Reset if no else found
                         }
 
-                        // Evaluate the condition and choose the branch
-                        const result = try evaluateComptimeIf(self.allocator, condition, then_block, else_block);
-
                         try transforms.append(.{
                             .start_byte = @intCast(start),
                             .end_byte = @intCast(i),
-                            .replacement = result, // evaluateComptimeIf returns arena-allocated memory
+                            .replacement = try self.allocator.dupe(u8, source[start..i]),
                             .transform_type = .comptime_if,
                         });
                     }
@@ -891,6 +981,280 @@ pub const App = struct {
                 i += 1;
             }
         }
+    }
+
+    fn evaluateComptimeTransforms(self: *App, source: []const u8, comptime_transforms: *std.ArrayList(ComptimeTransform), final_transforms: *std.ArrayList(ComptimeTransform), src_dir: []const u8, symbol_table: std.StringHashMap([]Symbol)) !void {
+        _ = src_dir;
+        
+        if (comptime_transforms.items.len == 0) return;
+        
+        std.log.info("Found {d} comptime transforms to evaluate\n", .{comptime_transforms.items.len});
+        
+        std.mem.sort(ComptimeTransform, comptime_transforms.items, {}, compareTransforms);
+        
+        var eval_script = std.ArrayList(u8).init(self.allocator);
+        defer eval_script.deinit();
+        
+        try eval_script.appendSlice("const __blocks = {};\n");
+        try eval_script.appendSlice("const __results = {};\n\n");
+        
+        var all_sources = std.ArrayList(u8).init(self.allocator);
+        defer all_sources.deinit();
+        
+        var iter = symbol_table.iterator();
+        while (iter.next()) |entry| {
+            const symbols = entry.value_ptr.*;
+            for (symbols) |symbol| {
+                if (std.mem.indexOf(u8, symbol.declaration, "comptime") != null) continue;
+                
+                if (symbol.kind == .variable and std.mem.indexOf(u8, symbol.declaration, "=") != null) {
+                    if (std.mem.indexOf(u8, symbol.declaration, "=")) |eq_pos| {
+                        const after_eq = symbol.declaration[eq_pos + 1 ..];
+                        if (std.mem.indexOf(u8, after_eq, "comptime") != null) {
+                            continue;
+                        }
+                    }
+                }
+                
+                if (std.mem.startsWith(u8, symbol.declaration, "export ")) {
+                    try all_sources.appendSlice(symbol.declaration[7..]);
+                } else {
+                    try all_sources.appendSlice(symbol.declaration);
+                }
+                try all_sources.append('\n');
+            }
+        }
+        
+        try eval_script.appendSlice(all_sources.items);
+        try eval_script.append('\n');
+        
+        for (comptime_transforms.items, 0..) |transform, idx| {
+            if (transform.transform_type == .comptime_block) {
+                const block_content = std.mem.trim(u8, transform.replacement, " \t\n\r");
+                const has_return = std.mem.indexOf(u8, block_content, "return") != null;
+                const is_expression = !has_return and (std.mem.indexOf(u8, block_content, "const ") == null and 
+                                                       std.mem.indexOf(u8, block_content, "let ") == null and
+                                                       std.mem.indexOf(u8, block_content, "var ") == null);
+                
+                if (has_return) {
+                    try eval_script.appendSlice(try std.fmt.allocPrint(self.allocator,
+                        \\__blocks[{d}] = (function() {{
+                        \\    {s}
+                        \\}})();
+                        \\
+                    , .{idx, block_content}));
+                } else if (is_expression) {
+                    try eval_script.appendSlice(try std.fmt.allocPrint(self.allocator,
+                        \\__blocks[{d}] = (function() {{
+                        \\    return ({s});
+                        \\}})();
+                        \\
+                    , .{idx, block_content}));
+                } else {
+                    try eval_script.appendSlice(try std.fmt.allocPrint(self.allocator,
+                        \\__blocks[{d}] = (function() {{
+                        \\    {s}
+                        \\}})();
+                        \\
+                    , .{idx, block_content}));
+                }
+            } else if (transform.transform_type == .comptime_expression) {
+                const expr = std.mem.trim(u8, transform.replacement, " \t\n\r");
+                try eval_script.appendSlice(try std.fmt.allocPrint(self.allocator,
+                    \\__blocks[{d}] = {s};
+                    \\
+                , .{idx, expr}));
+            } else if (transform.transform_type == .comptime_if) {
+                const content = transform.replacement;
+                const if_pos = std.mem.indexOf(u8, content, "comptime if") orelse continue;
+                const paren_start = std.mem.indexOf(u8, content[if_pos + 11 ..], "(") orelse continue;
+                const paren_end = findMatchingParen(content[if_pos + 11 + paren_start + 1 ..]) orelse continue;
+                
+                const condition = content[if_pos + 11 + paren_start + 1 .. if_pos + 11 + paren_start + 1 + paren_end];
+                
+                const then_start = std.mem.indexOf(u8, content[if_pos + 11 + paren_start + paren_end + 2 ..], "{") orelse continue;
+                const then_block_start = if_pos + 11 + paren_start + paren_end + 2 + then_start;
+                const then_block_end = findMatchingBrace(content[then_block_start + 1 ..]) orelse continue;
+                const then_content = content[then_block_start + 1 .. then_block_start + 1 + then_block_end];
+                
+                var else_content: []const u8 = "";
+                const else_pos = std.mem.indexOf(u8, content[then_block_start + 1 + then_block_end + 1 ..], "else");
+                if (else_pos) |ep| {
+                    const else_brace = std.mem.indexOf(u8, content[then_block_start + 1 + then_block_end + 1 + ep + 4 ..], "{") orelse 0;
+                    const else_start = then_block_start + 1 + then_block_end + 1 + ep + 4 + else_brace;
+                    const else_end = findMatchingBrace(content[else_start + 1 ..]) orelse 0;
+                    else_content = content[else_start + 1 .. else_start + 1 + else_end];
+                }
+                
+                try eval_script.appendSlice(try std.fmt.allocPrint(self.allocator,
+                    \\__results[{d}] = (function() {{
+                    \\    if ({s}) {{
+                    \\        return {s};
+                    \\    }} else {{
+                    \\        return {s};
+                    \\    }}
+                    \\}})();
+                    \\
+                , .{idx, condition, 
+                    std.json.Stringify.valueAlloc(self.allocator, then_content, .{}) catch try std.fmt.allocPrint(self.allocator, "'{s}'", .{then_content}),
+                    std.json.Stringify.valueAlloc(self.allocator, else_content, .{}) catch try std.fmt.allocPrint(self.allocator, "'{s}'", .{else_content})}));
+            }
+        }
+        
+        try eval_script.appendSlice(
+            \\console.log(JSON.stringify({
+            \\    blocks: Object.fromEntries(Object.entries(__blocks).map(([k,v]) => {
+            \\        if (v === undefined || v === null) return [k, ''];
+            \\        if (typeof v === 'object' && !Array.isArray(v)) {
+            \\            const toObjectLiteral = (obj) => {
+            \\                if (obj === null) return 'null';
+            \\                if (obj === undefined) return 'undefined';
+            \\                if (typeof obj === 'string') return JSON.stringify(obj);
+            \\                if (typeof obj === 'number' || typeof obj === 'boolean') return String(obj);
+            \\                if (Array.isArray(obj)) return '[' + obj.map(toObjectLiteral).join(', ') + ']';
+            \\                if (typeof obj === 'object') {
+            \\                    const entries = Object.entries(obj);
+            \\                    if (entries.length === 0) return '{}';
+            \\                    const props = entries.map(([key, value]) => {
+            \\                        const needsQuotes = !/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key);
+            \\                        const formattedKey = needsQuotes ? JSON.stringify(key) : key;
+            \\                        return `${formattedKey}: ${toObjectLiteral(value)}`;
+            \\                    });
+            \\                    return '{' + props.join(', ') + '}';
+            \\                }
+            \\                return String(obj);
+            \\            };
+            \\            return [k, toObjectLiteral(v)];
+            \\        }
+            \\        if (Array.isArray(v)) {
+            \\            return [k, '[' + v.map(x => typeof x === 'string' ? JSON.stringify(x) : x).join(', ') + ']'];
+            \\        }
+            \\        return [k, String(v)];
+            \\    })),
+            \\    results: __results
+            \\}));
+            \\
+        );
+        
+        const temp_file_path = "comptime_eval_all_temp.ts";
+        var temp_file = try std.fs.cwd().createFile(temp_file_path, .{});
+        defer temp_file.close();
+        defer std.fs.cwd().deleteFile(temp_file_path) catch {};
+        
+        try temp_file.writeAll(eval_script.items);
+        
+        const cwd_path = try std.process.getCwdAlloc(self.allocator);
+        defer self.allocator.free(cwd_path);
+        
+        const absolute_temp_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ cwd_path, temp_file_path });
+        defer self.allocator.free(absolute_temp_path);
+        
+        const result = std.process.Child.run(.{
+            .allocator = self.allocator,
+            .argv = &[_][]const u8{ "bun", absolute_temp_path },
+            .cwd = ".",
+        }) catch |err| blk: {
+            if (err == error.FileNotFound) {
+                break :blk try std.process.Child.run(.{
+                    .allocator = self.allocator,
+                    .argv = &[_][]const u8{ "node", absolute_temp_path },
+                    .cwd = ".",
+                });
+            }
+            return err;
+        };
+        
+        defer self.allocator.free(result.stdout);
+        defer self.allocator.free(result.stderr);
+        
+        if (result.stderr.len > 0) {
+            std.log.err("Failed to evaluate comptime blocks: {s}\n", .{result.stderr});
+            return error.ComptimeEvaluationFailed;
+        }
+        
+        std.log.info("Evaluation result: {s}\n", .{result.stdout});
+        
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, result.stdout, .{}) catch {
+            std.log.err("Failed to parse JSON results: {s}\n", .{result.stdout});
+            return error.ComptimeEvaluationFailed;
+        };
+        defer parsed.deinit();
+        
+        const root = parsed.value.object;
+        const blocks = root.get("blocks") orelse return error.ComptimeEvaluationFailed;
+        const results = root.get("results") orelse return error.ComptimeEvaluationFailed;
+        
+        for (comptime_transforms.items, 0..) |transform, idx| {
+            const idx_str = try std.fmt.allocPrint(self.allocator, "{d}", .{idx});
+            defer self.allocator.free(idx_str);
+            
+            if (transform.transform_type == .comptime_block or transform.transform_type == .comptime_expression) {
+                const block_result = blocks.object.get(idx_str);
+                const result_str = if (block_result) |br| switch (br) {
+                    .string => |s| s,
+                    else => "",
+                } else "";
+                
+                const is_side_effect = result_str.len == 0;
+                const replacement = result_str;
+                if (is_side_effect) {
+                    var end = transform.end_byte;
+                    if (end < source.len and source[end] == '\n') {
+                        end += 1;
+                    }
+                    try final_transforms.append(.{
+                        .start_byte = transform.start_byte,
+                        .end_byte = @intCast(end),
+                        .replacement = try self.allocator.dupe(u8, ""),
+                        .transform_type = transform.transform_type,
+                    });
+                } else {
+                    try final_transforms.append(.{
+                        .start_byte = transform.start_byte,
+                        .end_byte = transform.end_byte,
+                        .replacement = try self.allocator.dupe(u8, replacement),
+                        .transform_type = transform.transform_type,
+                    });
+                }
+            } else if (transform.transform_type == .comptime_if) {
+                const if_result = results.object.get(idx_str);
+                const content_str = if (if_result) |ir| switch (ir) {
+                    .string => |s| s,
+                    else => "",
+                } else "";
+                
+                try final_transforms.append(.{
+                    .start_byte = transform.start_byte,
+                    .end_byte = transform.end_byte,
+                    .replacement = try self.allocator.dupe(u8, content_str),
+                    .transform_type = transform.transform_type,
+                });
+            }
+        }
+    }
+    
+    fn findMatchingParen(content: []const u8) ?usize {
+        var depth: i32 = 1;
+        for (content, 0..) |c, i| {
+            if (c == '(') depth += 1;
+            if (c == ')') {
+                depth -= 1;
+                if (depth == 0) return i;
+            }
+        }
+        return null;
+    }
+    
+    fn findMatchingBrace(content: []const u8) ?usize {
+        var depth: i32 = 1;
+        for (content, 0..) |c, i| {
+            if (c == '{') depth += 1;
+            if (c == '}') {
+                depth -= 1;
+                if (depth == 0) return i;
+            }
+        }
+        return null;
     }
 
     fn evaluateComptimeIf(allocator: std.mem.Allocator, condition: []const u8, then_block: []const u8, else_block: ?[]const u8) ![]const u8 {
@@ -1267,14 +1631,50 @@ fn evaluateComptimeBlock(allocator: std.mem.Allocator, block_content: []const u8
     // Use Bun/Node to evaluate the JavaScript/TypeScript code
     const trimmed = std.mem.trim(u8, block_content, " \t\n\r");
 
+    // Check if this is a side-effect only block or an expression
     const has_return = std.mem.indexOf(u8, trimmed, "return") != null;
+    
+    // Check if it's a simple expression (starts with object/array literal, function call, etc)
+    const is_expression = blk: {
+        // Skip whitespace
+        var idx: usize = 0;
+        while (idx < trimmed.len and (trimmed[idx] == ' ' or trimmed[idx] == '\t')) idx += 1;
+        
+        if (idx < trimmed.len) {
+            const first_char = trimmed[idx];
+            // Check for expression patterns
+            if (first_char == '{' or first_char == '[' or first_char == '"' or first_char == '\'' or 
+                (first_char >= '0' and first_char <= '9') or first_char == '-' or first_char == '+') {
+                break :blk true;
+            }
+            // Check for function calls or property access
+            if (std.mem.indexOf(u8, trimmed, "(") != null and std.mem.indexOf(u8, trimmed, ";") == null) {
+                break :blk true;
+            }
+        }
+        break :blk false;
+    };
+    
+    // Check if it contains statements (const, let, var, if, for, etc)
+    const has_statements = std.mem.indexOf(u8, trimmed, "const ") != null or
+                          std.mem.indexOf(u8, trimmed, "let ") != null or
+                          std.mem.indexOf(u8, trimmed, "var ") != null or
+                          std.mem.indexOf(u8, trimmed, "if ") != null or
+                          std.mem.indexOf(u8, trimmed, "for ") != null or
+                          std.mem.indexOf(u8, trimmed, "while ") != null or
+                          std.mem.indexOf(u8, trimmed, "try ") != null;
 
     // Wrap the comptime block content in an IIFE 
     var wrapped_code: []const u8 = undefined;
     if (has_return) {
+        // Explicit return statement
         wrapped_code = try std.fmt.allocPrint(allocator, "(function() {{ {s} }})()", .{trimmed});
-    } else {
+    } else if (is_expression and !has_statements) {
+        // Simple expression without statements
         wrapped_code = try std.fmt.allocPrint(allocator, "(function() {{ return {s}; }})()", .{trimmed});
+    } else {
+        // Side-effect blocks with statements
+        wrapped_code = try std.fmt.allocPrint(allocator, "(function() {{ {s}; return '__SIDE_EFFECT_ONLY__'; }})()", .{trimmed});
     }
     defer allocator.free(wrapped_code);
 
@@ -1397,7 +1797,15 @@ fn evaluateComptimeBlock(allocator: std.mem.Allocator, block_content: []const u8
         return error.ComptimeEvaluationFailed;
     }
 
-    return allocator.dupe(u8, result.stdout) catch return error.OutOfMemory;
+    const output = std.mem.trimRight(u8, result.stdout, "\r\n");
+    
+    // Check if this was a side-effect only block
+    if (std.mem.eql(u8, output, "__SIDE_EFFECT_ONLY__")) {
+        // Return empty string for side-effect blocks so they get removed from output
+        return allocator.dupe(u8, "") catch return error.OutOfMemory;
+    }
+    
+    return allocator.dupe(u8, output) catch return error.OutOfMemory;
 }
 
 const compareTransforms = struct {
